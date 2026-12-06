@@ -5,11 +5,13 @@ import cl.duocuc.siniestros.client.UsuarioClient;
 import cl.duocuc.siniestros.dto.AsignarRequest;
 import cl.duocuc.siniestros.dto.AvanzarRequest;
 import cl.duocuc.siniestros.dto.CompaniaDto;
+import cl.duocuc.siniestros.dto.GestionRequest;
 import cl.duocuc.siniestros.dto.RegistrarSiniestroRequest;
 import cl.duocuc.siniestros.dto.SiniestroResponse;
 import cl.duocuc.siniestros.dto.TipoSiniestroDto;
 import cl.duocuc.siniestros.dto.UsuarioDto;
 import cl.duocuc.siniestros.model.Siniestro;
+import cl.duocuc.siniestros.model.Gestion;
 import cl.duocuc.siniestros.repository.GestionRepository;
 import cl.duocuc.siniestros.repository.SiniestroRepository;
 import cl.duocuc.siniestros.service.AvisoService;
@@ -24,10 +26,15 @@ import java.util.Optional;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.eq;
 
 class SiniestroServiceTest {
 
@@ -138,5 +145,102 @@ class SiniestroServiceTest {
                 () -> servicio.avanzar("1", new AvanzarRequest("", "")));
 
         assertEquals(400, error.getStatusCode().value());
+    }
+
+    @Test void listasFiltranPorPropietarioYEstado() {
+        when(siniestros.findByAseguradoIdOrderByIdDesc("1")).thenReturn(List.of(casoRecibido()));
+        when(siniestros.findByLiquidadorIdAndArchivadoFalseOrderByIdDesc("9")).thenReturn(List.of(casoRecibido()));
+        when(siniestros.findByLiquidadorIdAndArchivadoTrueOrderByIdDesc("9")).thenReturn(List.of());
+        when(siniestros.findByLiquidadorIdIsNullAndEtapaOrderByIdAsc("RECIBIDO")).thenReturn(List.of(casoRecibido()));
+        assertEquals(1, servicio.listarPorAsegurado("1").size());
+        assertEquals(1, servicio.listarPorLiquidador("9").size());
+        assertTrue(servicio.listarArchivados("9").isEmpty());
+        assertEquals(1, servicio.listarSinAsignar().size());
+    }
+
+    @Test void archivarSoloPermiteCasosCerradosYRestaurar() {
+        Siniestro caso = casoRecibido();
+        when(siniestros.findById("1")).thenReturn(Optional.of(caso));
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.archivar("1", true)).getStatusCode().value());
+        caso.setEtapa("CERRADO");
+        assertEquals("CERRADO", servicio.archivar("1", true).etapa());
+        assertTrue(caso.isArchivado());
+        servicio.archivar("1", false);
+        assertFalse(caso.isArchivado());
+        verify(siniestros, times(2)).save(caso);
+    }
+
+    @Test void desistirValidaMotivoYCierraElCaso() {
+        Siniestro caso = casoRecibido();
+        when(siniestros.findById("1")).thenReturn(Optional.of(caso));
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.desistir("1", " ")).getStatusCode().value());
+        assertEquals("CERRADO", servicio.desistir("1", " Cambio de opinión ").etapa());
+        assertEquals("Desistido", caso.getResultadoCierre());
+        assertEquals("Cambio de opinión", caso.getMensajeCierre());
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.desistir("1", "otra vez")).getStatusCode().value());
+    }
+
+    @Test void descripcionSoloPuedeEditarCasoRecibido() {
+        Siniestro caso = casoRecibido();
+        when(siniestros.findById("1")).thenReturn(Optional.of(caso));
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.actualizarDescripcion("1", " ")).getStatusCode().value());
+        assertEquals("Nueva descripción", servicio.actualizarDescripcion("1", " Nueva descripción ").descripcion());
+        caso.setEtapa("EVALUACION");
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.actualizarDescripcion("1", "cambio")).getStatusCode().value());
+    }
+
+    @Test void disponiblesSoloMuestraAreaDelLiquidador() {
+        Siniestro vehiculo = casoRecibido();
+        Siniestro hogar = casoRecibido(); hogar.setId("2"); hogar.setTipoCodigo("HOGAR");
+        when(siniestros.findByLiquidadorIdIsNullAndEtapaOrderByIdAsc("RECIBIDO")).thenReturn(List.of(vehiculo, hogar));
+        when(usuarios.obtener("9")).thenReturn(new UsuarioDto("9", "María", "m@x.cl", "", "VEHICULOS", "2", "Liquidador", null));
+        when(catalogos.obtenerTipo("HOGAR")).thenReturn(new TipoSiniestroDto("2", "HOGAR", "Casa", false, List.of()));
+        assertEquals("1", servicio.listarDisponibles("9").getFirst().id());
+        assertEquals(1, servicio.listarDisponibles("9").size());
+        when(usuarios.obtener("9")).thenReturn(null);
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.listarDisponibles("9")).getStatusCode().value());
+    }
+
+    @Test void tomarRechazaCasoYaAsignado() {
+        Siniestro caso = casoRecibido(); caso.setLiquidadorId("9");
+        when(siniestros.findById("1")).thenReturn(Optional.of(caso));
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.tomar("1", "11")).getStatusCode().value());
+    }
+
+    @Test void cargaCuentaAbiertosYCerrados() {
+        Siniestro abierto = casoRecibido(); abierto.setLiquidadorId("9");
+        Siniestro cerrado = casoRecibido(); cerrado.setId("2"); cerrado.setLiquidadorId("9"); cerrado.setEtapa("CERRADO");
+        when(siniestros.findAll()).thenReturn(List.of(abierto, cerrado, casoRecibido()));
+        when(usuarios.obtener("9")).thenReturn(new UsuarioDto("9", "María", "m@x.cl", "", "VEHICULOS", "2", "Liquidador", null));
+        var carga = servicio.carga();
+        assertEquals(1, carga.size());
+        assertEquals(1, carga.getFirst().abiertos());
+        assertEquals(1, carga.getFirst().cerrados());
+    }
+
+    @Test void avanzarRecorreEtapasYCierraConResultado() {
+        Siniestro caso = casoRecibido();
+        when(siniestros.findById("1")).thenReturn(Optional.of(caso));
+        assertEquals("EVALUACION", servicio.avanzar("1", new AvanzarRequest(null, null)).etapa());
+        assertEquals("LIQUIDACION", servicio.avanzar("1", new AvanzarRequest(null, null)).etapa());
+        assertEquals("CERRADO", servicio.avanzar("1", new AvanzarRequest(" Aprobado ", " Pagado ")).etapa());
+        assertEquals("Aprobado", caso.getResultadoCierre());
+        assertEquals("Pagado", caso.getMensajeCierre());
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> servicio.avanzar("1", new AvanzarRequest("x", "y"))).getStatusCode().value());
+    }
+
+    @Test void gestionesValidanCasoYDescripcion() {
+        when(siniestros.findById("1")).thenReturn(Optional.of(casoRecibido()));
+        GestionRepository gestiones = mock(GestionRepository.class);
+        SiniestroService svc = new SiniestroService(siniestros, gestiones, catalogos, usuarios, mock(AvisoService.class));
+        when(gestiones.save(any())).thenAnswer(i -> i.getArgument(0));
+        when(gestiones.findBySiniestroIdOrderByIdAsc("1")).thenReturn(List.of());
+        assertTrue(svc.listarGestiones("1").isEmpty());
+        assertEquals(400, assertThrows(ResponseStatusException.class, () -> svc.agregarGestion("1", new GestionRequest("", " ", true))).getStatusCode().value());
+        Gestion g = svc.agregarGestion("1", new GestionRequest("", " Revisado ", null));
+        assertEquals("Equipo liquidador", g.getResponsable());
+        assertEquals("Revisado", g.getDescripcion());
+        assertTrue(g.isVisibleAsegurado());
+        assertEquals(404, assertThrows(ResponseStatusException.class, () -> svc.listarGestiones("otro")).getStatusCode().value());
     }
 }
